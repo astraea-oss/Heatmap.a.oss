@@ -9,27 +9,16 @@ import {
   WorkspaceLeaf,
 } from "obsidian";
 
+import {
+  FileEditActivitySource,
+  type ActivityDatabase,
+  type ActivitySource,
+} from "./activity-source.ts";
+import { localDateKey, localHourKey, parseActivityDayKey } from "./local-day.ts";
+import { WordsCountActivitySource } from "./wordscount-adapter.ts";
+
 type HeatmapMetric = "fileEdits" | "wordsWritten";
 type HeatmapViewMode = "day" | "month" | "year";
-
-interface ActivityDay {
-  fileEdits: number;
-  hours?: Record<string, ActivityHour>;
-}
-
-interface ActivityHour {
-  fileEdits: number;
-}
-
-interface ActivityDatabase {
-  [date: string]: ActivityDay;
-}
-
-interface WordsCountSession {
-  metrics?: {
-    wordCount?: number;
-  };
-}
 
 interface ActivityHeatmapSettings {
   metric: HeatmapMetric;
@@ -57,6 +46,8 @@ const DEFAULT_SETTINGS: ActivityHeatmapSettings = {
 export default class ActivityHeatmapPlugin extends Plugin {
   settings!: ActivityHeatmapSettings;
   activityDatabase: ActivityDatabase = {};
+  private wordsCountSource: WordsCountActivitySource | null = null;
+  private wordsCountSourcePath = "";
 
   async onload() {
     this.injectStyles();
@@ -333,8 +324,8 @@ export default class ActivityHeatmapPlugin extends Plugin {
 
   async recordFileEdit() {
     const now = new Date();
-    const today = this.formatDate(now);
-    const hour = String(now.getHours()).padStart(2, "0");
+    const today = localDateKey(now);
+    const hour = localHourKey(now);
     const current = this.activityDatabase[today] ?? { fileEdits: 0 };
     current.fileEdits += 1;
     current.hours = current.hours ?? {};
@@ -348,84 +339,22 @@ export default class ActivityHeatmapPlugin extends Plugin {
     }
   }
 
-  async getMetricByDate(): Promise<Record<string, number>> {
-    if (this.settings.metric === "wordsWritten") {
-      return this.getWordsCountByDate();
+  activitySource(): ActivitySource {
+    if (this.settings.metric !== "wordsWritten") {
+      return new FileEditActivitySource(() => this.activityDatabase);
     }
 
-    const result: Record<string, number> = {};
-    for (const [date, day] of Object.entries(this.activityDatabase)) {
-      result[date] = day.fileEdits || 0;
-    }
-    return result;
-  }
-
-  async getMetricByHour(dateKey: string): Promise<Record<string, number>> {
-    if (this.settings.metric === "wordsWritten") {
-      return this.getWordsCountByHour(dateKey);
-    }
-
-    const result: Record<string, number> = {};
-    const hours = this.activityDatabase[dateKey]?.hours ?? {};
-    for (const [hour, value] of Object.entries(hours)) {
-      result[hour] = value.fileEdits || 0;
-    }
-    return result;
-  }
-
-  async getWordsCountByDate(): Promise<Record<string, number>> {
-    const result: Record<string, number> = {};
     const path = this.getWordsCountDatabasePath();
-
-    if (!path || !(await this.app.vault.adapter.exists(path))) {
-      return result;
-    }
-
-    try {
-      const raw = await this.app.vault.adapter.read(path);
-      const parsed = JSON.parse(raw) as Record<string, WordsCountSession[]>;
-
-      for (const [date, sessions] of Object.entries(parsed)) {
-        if (!Array.isArray(sessions)) continue;
-        result[date] = sessions.reduce((sum, session) => {
-          return sum + Math.max(0, session.metrics?.wordCount ?? 0);
-        }, 0);
-      }
-    } catch (error) {
-      console.error("Failed to load WordsCount database:", error);
-      new Notice("Heatmap could not read WordsCount data");
-    }
-
-    return result;
-  }
-
-  async getWordsCountByHour(dateKey: string): Promise<Record<string, number>> {
-    const result: Record<string, number> = {};
-    const path = this.getWordsCountDatabasePath();
-
-    if (!path || !(await this.app.vault.adapter.exists(path))) {
-      return result;
-    }
-
-    try {
-      const raw = await this.app.vault.adapter.read(path);
-      const parsed = JSON.parse(raw) as Record<string, WordsCountSession[]>;
-      const sessions = parsed[dateKey] ?? [];
-
-      sessions.forEach((session) => {
-        const start = (session as { start?: string }).start;
-        const startDate = start ? new Date(start) : null;
-        if (!startDate || Number.isNaN(startDate.getTime())) return;
-
-        const hour = String(startDate.getHours()).padStart(2, "0");
-        result[hour] = (result[hour] ?? 0) + Math.max(0, session.metrics?.wordCount ?? 0);
+    if (!this.wordsCountSource || this.wordsCountSourcePath !== path) {
+      this.wordsCountSource = new WordsCountActivitySource({
+        files: this.app.vault.adapter,
+        databasePath: path,
+        onUnavailable: () =>
+          new Notice("Heatmap couldn't locate WordsCount data"),
       });
-    } catch (error) {
-      console.error("Failed to load WordsCount hourly data:", error);
-      new Notice("Heatmap could not read WordsCount data");
+      this.wordsCountSourcePath = path;
     }
-
-    return result;
+    return this.wordsCountSource;
   }
 
   getWordsCountDatabasePath(): string {
@@ -441,13 +370,6 @@ export default class ActivityHeatmapPlugin extends Plugin {
     ];
 
     return `${plugin?.manifest.dir ?? this.settings.wordsCountPluginId}/database.json`;
-  }
-
-  formatDate(date: Date): string {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    return `${year}-${month}-${day}`;
   }
 
   formatNumber(value: number): string {
@@ -486,12 +408,12 @@ class ActivityHeatmapView extends ItemView {
     container.empty();
     container.addClass("activity-heatmap");
 
-    const valuesByDate = await this.plugin.getMetricByDate();
+    const valuesByDate = await this.plugin.activitySource().byLocalDay();
     this.renderToolbar(container);
 
     if (this.viewMode === "day") {
-      const dateKey = this.plugin.formatDate(this.visibleDate);
-      const valuesByHour = await this.plugin.getMetricByHour(dateKey);
+      const dateKey = localDateKey(this.visibleDate);
+      const valuesByHour = await this.plugin.activitySource().byLocalHour(dateKey);
       const hours = this.getHoursToRender(valuesByHour);
       const maxHourValue = Math.max(0, ...hours.map((hour) => hour.value));
       const total = hours.reduce((sum, hour) => sum + hour.value, 0);
@@ -727,7 +649,7 @@ class ActivityHeatmapView extends ItemView {
       date.setDate(date.getDate() + 1)
     ) {
       const current = new Date(date);
-      const dateKey = this.plugin.formatDate(date);
+      const dateKey = localDateKey(date);
       days.push({
         date: current,
         dateKey,
@@ -759,10 +681,9 @@ class ActivityHeatmapView extends ItemView {
     for (let month = 0; month < 12; month++) {
       let value = 0;
       for (const [dateKey, dateValue] of Object.entries(valuesByDate)) {
-        const [entryYear, entryMonth] = dateKey.split("-").map(Number);
-        if (entryYear === year && entryMonth === month + 1) {
-          value += dateValue;
-        }
+        const parts = parseActivityDayKey(dateKey);
+        if (!parts || parts.year !== year || parts.month !== month + 1) continue;
+        value += dateValue;
       }
 
       const label = new Date(year, month, 1).toLocaleDateString(undefined, {
