@@ -143,6 +143,28 @@ describe("WordsCountActivitySource.byLocalDay", () => {
     });
   });
 
+  it("validates the upstream session schema fields that gate reading", async () => {
+    const start = new Date(2026, 2, 7, 12, 0, 0, 0);
+    const key = localDateKey(start);
+
+    const source = new WordsCountActivitySource({
+      files: new FakeFileAdapter({
+        [PATH]: database({
+          [key]: [
+            { ...session(start, 10), type: "other" }, // non-count type
+            { ...session(start, 10), schemaVersion: 2 },
+            { ...session(start, 10), session: "" },
+            { ...session(start, 10), session: undefined },
+            session(start, 30),
+          ],
+        }),
+      }),
+      databasePath: PATH,
+    });
+
+    assert.deepEqual(await source.byLocalDay(), { [key]: 30 });
+  });
+
   it("returns an empty record for missing, empty, and invalid files", async () => {
     const missing = new WordsCountActivitySource({
       files: new FakeFileAdapter({}),
@@ -202,6 +224,57 @@ describe("WordsCountActivitySource.byLocalHour", () => {
     });
 
     assert.deepEqual(await source.byLocalHour(dayKey), {});
+  });
+});
+
+describe("WordsCountActivitySource mtime cache", () => {
+  it("reads the file once per unchanged mtime across projections", async () => {
+    let reads = 0;
+    let mtime = 100;
+    const dayKey = "2026-03-07";
+    const morning = new Date(2026, 2, 7, 9, 0, 0, 0);
+    const files = {
+      exists: async () => true,
+      read: async () => {
+        reads += 1;
+        return database({ [dayKey]: [session(morning, 50)] });
+      },
+      stat: async () => ({ mtime }),
+    };
+
+    const source = new WordsCountActivitySource({
+      files,
+      databasePath: PATH,
+    });
+
+    assert.deepEqual(await source.byLocalDay(), {
+      [localDateKey(morning)]: 50,
+    });
+    assert.deepEqual(await source.byLocalHour(dayKey), { "09": 50 });
+    assert.equal(reads, 1);
+
+    mtime = 200;
+    assert.deepEqual(await source.byLocalHour(dayKey), { "09": 50 });
+    assert.equal(reads, 2);
+  });
+
+  it("does not cache when the adapter cannot stat the file", async () => {
+    let reads = 0;
+    const files = {
+      exists: async () => true,
+      read: async () => {
+        reads += 1;
+        return database({});
+      },
+    };
+
+    const source = new WordsCountActivitySource({
+      files,
+      databasePath: PATH,
+    });
+    await source.byLocalDay();
+    await source.byLocalDay();
+    assert.equal(reads, 2);
   });
 });
 

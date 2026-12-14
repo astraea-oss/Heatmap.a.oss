@@ -1,5 +1,5 @@
-function pad(value: number, length = 2): string {
-  return String(value).padStart(length, "0");
+function pad(value: number): string {
+  return String(value).padStart(2, "0");
 }
 
 export function localDateKey(date: Date): string {
