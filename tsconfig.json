@@ -6,9 +6,11 @@
       "strict": true,
       "moduleResolution": "Bundler",
       "esModuleInterop": true,
+      "allowImportingTsExtensions": true,
       "skipLibCheck": true,
       "forceConsistentCasingInFileNames": true,
-      "types": ["obsidian"]
+      "noEmit": true,
+      "types": ["obsidian", "node"]
     },
-    "include": ["src"]
+    "include": ["src", "tests"]
   }
